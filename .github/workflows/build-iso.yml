@@ -1,0 +1,86 @@
+name: Build Void musl ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_pkg:
+        description: "Void kernel package to install instead of linux (6.18)"
+        required: true
+        default: "linux7.3"
+        type: string
+      arch:
+        description: "Target architecture"
+        required: true
+        default: "x86_64-musl"
+        type: choice
+        options:
+          - x86_64-musl
+          - x86_64
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and verify ISO inside Void container
+        env:
+          KERNEL_PKG: ${{ inputs.kernel_pkg }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          mkdir -p out
+          chmod +x scripts/verify-iso.sh
+          docker run --rm --privileged \
+            -e KERNEL_PKG="$KERNEL_PKG" \
+            -e ARCH="$ARCH" \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/out:/out" \
+            ghcr.io/void-linux/void-glibc-full:latest \
+            /bin/bash -euxo pipefail -c '
+              xbps-install -Suy xbps
+              xbps-install -Sy git make bash coreutils findutils sed tar gawk \
+                squashfs-tools xorriso liblz4 dosfstools mtools which jq \
+                python3 util-linux
+
+              if [ "$ARCH" = "x86_64-musl" ]; then
+                NONFREE_REPO="https://repo-default.voidlinux.org/current/musl/nonfree"
+              else
+                NONFREE_REPO="https://repo-default.voidlinux.org/current/nonfree"
+              fi
+
+              git clone --depth=1 https://github.com/void-linux/void-mklive.git /build/void-mklive
+              cd /build/void-mklive
+              git rev-parse HEAD > /out/mklive-commit.txt
+
+              python3 /src/scripts/patch-installer.py installer.sh.in "$KERNEL_PKG" "$NONFREE_REPO"
+              make
+
+              ./mkiso.sh -a "$ARCH" -b base -- \
+                -v "$KERNEL_PKG" \
+                -r "$NONFREE_REPO" \
+                -I /src/overlay \
+                -p "void-repo-nonfree intel-ucode"
+
+              ISO=$(ls -1 void-live-*.iso | head -n1)
+              mv "$ISO" /out/
+              /src/scripts/verify-iso.sh "/out/$ISO" "$ARCH" "$KERNEL_PKG" /out
+            '
+
+      - name: Generate SHA256 checksum
+        working-directory: out
+        run: sha256sum void-live-*.iso > sha256sum.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_PKG: ${{ inputs.kernel_pkg }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          COMMIT="$(cat out/mklive-commit.txt)"
+          TAG="void-${ARCH}-${KERNEL_PKG}-$(date +%Y%m%d-%H%M)"
+          gh release create "$TAG" out/void-live-*.iso out/sha256sum.txt out/packages.txt \
+            --title "Void ${ARCH} base (${KERNEL_PKG}) - $(date +%Y-%m-%d)" \
+            --notes "Built from void-mklive@${COMMIT}. Both Local and Network modes in void-installer block linux (6.18) and install ${KERNEL_PKG} + linux-base + intel-ucode."
